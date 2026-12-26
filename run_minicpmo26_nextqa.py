@@ -1,0 +1,490 @@
+"""MiniCPM-o 2.6 on the frozen NExT-QA 8564-question test selection.
+
+Reuse S09's question formatting and answer parser, and S02's scoring helpers.
+Preparation, parsing and scoring run under sam3 Python; GPU inference uses the
+existing MiniCPM environment. Only the scoring process reads reference answers.
+"""
+
+import thg_paths as _thg
+
+import argparse
+import fcntl
+import gc
+import hashlib
+import importlib.util
+import json
+import math
+import os
+import sqlite3
+import subprocess
+import sys
+import wave
+from collections import Counter
+from contextlib import closing
+from pathlib import Path
+
+
+PROJECT = _thg.ROOT
+CONDITION = "minicpmo26_no_graph"
+STEM = "nextqa_minicpmo26_test_8564"
+MAX_FRAMES = 64
+FRAME_SIZE = 224
+MAX_NEW_TOKENS = 32
+AUDIO_RATE = 16000
+
+
+def save_json(path, value):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_suffix(path.suffix + ".tmp")
+    temporary.write_text(json.dumps(value, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    temporary.replace(path)
+
+
+def import_script(path, name):
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def load_s09(args):
+    module = import_script(args.project_root / "scripts/nextqa/S09_run_nextqa_model_comparison.py", "minicpmo_nextqa_s09")
+    module.ROOT = args.project_root
+    module.S20_PATH = args.project_root / "scripts/intentbench/S20_run_intentbench_matched_inference.py"
+    return module
+
+
+def pilot_rows(rows):
+    groups = (("CH", "CW"), ("TC", "TN", "TP"), ("DC", "DL", "DO"))
+    selected = []
+    for members in groups:
+        unique = {}
+        for row in rows:
+            if row["question_type"] in members and row["has_audio"]:
+                unique.setdefault(row["video_id"], row)
+        videos = sorted(unique.values(), key=lambda row: (row["duration_s"], row["sample_id"]))
+        if len(videos) < 2:
+            raise RuntimeError("Each coarse question group needs two audio-video pilot candidates")
+        selected.extend((videos[len(videos) // 2], videos[-1]))
+    silent = next((row for row in rows if not row["has_audio"]), None)
+    if silent is None:
+        raise RuntimeError("Expected the seven source videos without audio")
+    group_index = next(i for i, members in enumerate(groups) if silent["question_type"] in members)
+    selected[group_index * 2] = silent
+    if len({row["sample_id"] for row in selected}) != 6:
+        raise RuntimeError("Pilot contains duplicate questions")
+    return selected
+
+
+def prepare(args):
+    s09 = load_s09(args)
+    s20 = s09.import_s20()
+    manifest_bytes = args.manifest.read_bytes()
+    original = json.loads(manifest_bytes)
+    if not isinstance(original, list) or len(original) != 8564:
+        raise ValueError("Expected the original 8564-row frozen manifest, not its uploaded preview")
+    if Counter(row["question_type"] for row in original) != s09.EXPECTED_TYPE_COUNTS:
+        raise ValueError("Question-type distribution differs from the frozen test selection")
+    if len({str(row["sample_id"]) for row in original}) != 8564:
+        raise ValueError("Duplicate sample IDs")
+    forbidden = {"answer", "answers", "answer_index", "answer_letter", "answer_text", "final_answer",
+                 "solution", "prediction", "correctness", "ground_truth", "gold", "label", "target"}
+    media = {}
+    rows = []
+    for row in original:
+        if forbidden.intersection(row):
+            raise ValueError(f"Reference/prediction field in inference input: {row['sample_id']}")
+        options = row.get("options")
+        if not isinstance(options, list) or len(options) != 5:
+            raise ValueError(f"Expected five full options for {row['sample_id']}")
+        video_id = str(row["video_id"])
+        if video_id not in media:
+            path = Path(row["video_path"])
+            if not path.is_file() and args.video_root:
+                candidates = (args.video_root / path.parent.name / path.name, args.video_root / path.name)
+                path = next((p for p in candidates if p.is_file()), path)
+            if not path.is_file():
+                raise FileNotFoundError(f"{path}; use --video-root for the local videos directory if paths moved")
+            path = path.resolve()
+            wav = args.audio_cache / f"{path.stem}.wav"
+            has_audio = wav.is_file()
+            if has_audio:
+                with wave.open(str(wav), "rb") as stream:
+                    if (stream.getnchannels(), stream.getframerate(), stream.getsampwidth()) != (1, AUDIO_RATE, 2):
+                        raise ValueError(f"Expected 16 kHz mono PCM16 cache: {wav}")
+                    duration = stream.getnframes() / AUDIO_RATE
+            else:
+                probe = json.loads(subprocess.check_output([
+                    "ffprobe", "-v", "error", "-show_entries", "stream=codec_type:format=duration",
+                    "-of", "json", str(path),
+                ], text=True, timeout=30))
+                if any(item.get("codec_type") == "audio" for item in probe.get("streams", [])):
+                    raise FileNotFoundError(f"Source has audio but its cache is missing: {wav}")
+                duration = float(probe.get("format", {}).get("duration", 0))
+            if not math.isfinite(duration) or duration <= 0:
+                raise ValueError(f"Invalid media duration: {path}")
+            media[video_id] = dict(video_path=str(path), audio_path=str(wav.resolve()) if has_audio else None,
+                                   has_audio=has_audio, duration_s=duration)
+        elif Path(row["video_path"]).name != Path(media[video_id]["video_path"]).name:
+            raise ValueError(f"Conflicting video paths for video ID {video_id}")
+        sample = dict(sample_id=str(row["sample_id"]), dataset="NExT-QA", split="test", video_id=video_id,
+                      question_id=str(row["question_id"]), question_type=str(row["question_type"]),
+                      task_group=str(row["task_group"]), question=str(row["question"]).strip(),
+                      options=[str(option).strip() for option in options], **media[video_id])
+        sample["prompt"] = s09.build_user_text(s20, sample, "")
+        rows.append(sample)
+    audio_count = sum(item["has_audio"] for item in media.values())
+    if len(media) != 1000 or audio_count != 993:
+        raise ValueError(f"Expected 1000 videos: 993 with audio and 7 without; found {len(media)}, {audio_count}")
+    model_config = args.model / "config.json"
+    if not model_config.is_file():
+        raise FileNotFoundError(model_config)
+    protocol = dict(
+        schema_version="minicpmo_nextqa_frozen_v1", model="MiniCPM-o 2.6", condition=CONDITION,
+        manifest=str(args.manifest), manifest_sha256=hashlib.sha256(manifest_bytes).hexdigest(),
+        num_samples=8564, num_videos=1000, videos_with_audio=993, videos_without_audio=7,
+        model_path=str(args.model), model_config_sha256=hashlib.sha256(model_config.read_bytes()).hexdigest(),
+        video_sampling="uniform_subsampling_of_full_timeline_1fps_candidates", max_frames=MAX_FRAMES,
+        frame_size=FRAME_SIZE, video_aspect_ratio="resize_and_letterbox_square",
+        audio_cache=str(args.audio_cache), audio_scope="full_available_audio", audio_rate=AUDIO_RATE,
+        audio_chunk_seconds=1, no_audio_policy="official_video_only_chat_without_audio_arrays",
+        av_alignment="one_second_units; audio_complete; image_present_only_at_sampled_times",
+        dtype="bfloat16", conversation="MiniCPM.chat", system_prompt=s09.SYSTEM_PROMPT,
+        max_slice_nums=1, use_image_id=False, init_tts=False, transformers="4.44.2",
+        question_format="S09.build_user_text(no_graph)", answer_parser="S09.extract_single_choice",
+        max_new_tokens=MAX_NEW_TOKENS, do_sample=False, num_beams=1,
+        reject_expanded_input_truncation=True, graph_supplied=False,
+        ground_truth_used_for_inference=False, historical_predictions_used_for_inference=False,
+    )
+    save_json(args.out_dir / "prepared_inputs.json", dict(protocol=protocol, samples=rows))
+    print(f"Prepared {len(rows)} questions, {len(media)} videos; audio {audio_count}/1000", flush=True)
+    print("Question types:", dict(Counter(row["question_type"] for row in rows)), flush=True)
+    for row in pilot_rows(rows):
+        print(f"Pilot {row['sample_id']} {row['question_type']} {row['duration_s']:.1f}s audio={row['has_audio']}", flush=True)
+    print("PREFLIGHT PASS; reference answers were not read", flush=True)
+
+
+def parse_predictions(args):
+    s09 = load_s09(args)
+    s20 = s09.import_s20()
+    rows = json.loads(args.parse_raw.read_text(encoding="utf-8"))
+    for row in rows:
+        prediction = s09.extract_single_choice(s20, row["raw_output"])
+        row["prediction"] = prediction if prediction in tuple("ABCDE") else None
+        if args.pilot_check:
+            print(f"Pilot {row['sample_id']}: {row['prediction']!r} (raw={row['raw_output']!r})", flush=True)
+    save_json(args.parsed, rows)
+    count = sum(row["prediction"] is not None for row in rows)
+    print(f"Parsed {count}/{len(rows)}", flush=True)
+    if args.pilot_check and count != len(rows):
+        raise RuntimeError("Pilot parsing failed; inspect raw outputs before the full run")
+
+
+def score_predictions(args):
+    import numpy as np
+    s02 = import_script(args.project_root / "scripts/nextqa/S02_score_nextqa.py", "minicpmo_nextqa_s02")
+    predictions = s02.load_rows(args.predictions)
+    references = s02.load_rows(args.answers)
+    manifest = json.loads(args.manifest.read_text(encoding="utf-8"))
+    def index(rows):
+        result = {s02.sample_id(row): row for row in rows}
+        if len(rows) != 8564 or len(result) != 8564:
+            raise ValueError("Expected 8564 unique rows")
+        return result
+    pred, gold, frozen = index(predictions), index(references), index(manifest)
+    if set(pred) != set(gold) or set(pred) != set(frozen):
+        raise ValueError("Prediction/reference IDs differ from the frozen selection")
+    ids = list(frozen)
+    for sid in ids:
+        if pred[sid]["condition"] != CONDITION or pred[sid]["question_type"] != frozen[sid]["question_type"]:
+            raise ValueError(f"Condition or question-type mismatch: {sid}")
+    types = np.array([frozen[sid]["question_type"] for sid in ids])
+    normalized = [s02.normalize_prediction(pred[sid].get("prediction")) for sid in ids]
+    correct = np.array([normalized[i] == s02.normalize_gold(gold[sid]) for i, sid in enumerate(ids)])
+    def subset(mask):
+        return dict(count=int(mask.sum()), correct=int(correct[mask].sum()),
+                    accuracy_percent=s02.accuracy(correct, mask))
+    metrics = {"Overall": subset(np.ones(len(ids), dtype=bool))}
+    for group, members in s02.GROUPS.items():
+        metrics[group] = subset(np.isin(types, list(members)))
+    fine = {name: subset(types == name) for name in s02.TYPE_ORDER}
+    result = dict(model="MiniCPM-o 2.6", condition=CONDITION, num_samples=len(ids),
+                  invalid_predictions=sum(value is None for value in normalized),
+                  prediction_sha256=s02.sha256(args.predictions), answer_sha256=s02.sha256(args.answers),
+                  manifest_sha256=s02.sha256(args.manifest), metrics=metrics, fine_grained=fine)
+    path = args.out_dir / f"{STEM}_metrics.json"
+    save_json(path, result)
+    print(json.dumps(result, ensure_ascii=False, indent=2), flush=True)
+    print("Metrics:", path, flush=True)
+
+
+def uniform_indices(length, limit=MAX_FRAMES):
+    if length <= 0 or limit <= 0:
+        raise ValueError("Empty video or invalid frame limit")
+    if length <= limit:
+        return list(range(length))
+    if limit == 1:
+        return [length // 2]
+    return [i * (length - 1) // (limit - 1) for i in range(limit)]
+
+
+def prepare_minicpm_media(row):
+    import numpy as np
+    from PIL import Image
+
+    size = FRAME_SIZE
+    video_filter = (
+        f"fps=1:start_time=0:round=up,scale={size}:{size}:force_original_aspect_ratio=decrease,"
+        f"pad={size}:{size}:(ow-iw)/2:(oh-ih)/2"
+    )
+    pixels = subprocess.check_output([
+        "ffmpeg", "-nostdin", "-v", "error", "-i", row["video_path"],
+        "-map", "0:v:0", "-vf", video_filter, "-an", "-pix_fmt", "rgb24", "-f", "rawvideo", "pipe:1",
+    ])
+    if not pixels or len(pixels) % (size * size * 3):
+        raise ValueError(f"Invalid decoded video: {row['video_path']}")
+    frames = np.frombuffer(pixels, dtype=np.uint8).reshape(-1, size, size, 3)
+    indices = uniform_indices(len(frames))
+    images = {index: Image.fromarray(frames[index].copy()) for index in indices}
+    chunks = []
+    audio_samples = 0
+    if row["has_audio"]:
+        with wave.open(row["audio_path"], "rb") as stream:
+            if (stream.getnchannels(), stream.getframerate(), stream.getsampwidth()) != (1, AUDIO_RATE, 2):
+                raise ValueError("Expected 16 kHz mono PCM16 audio")
+            audio = np.frombuffer(stream.readframes(stream.getnframes()), dtype="<i2").astype(np.float32) / 32768
+        audio_samples = len(audio)
+        if not audio_samples:
+            raise ValueError("Empty cached audio")
+        chunks = [audio[i:i + AUDIO_RATE].copy() for i in range(0, len(audio), AUDIO_RATE)]
+        # Maintain original 1-second temporal units. At most 64 units contain
+        # a frame; every available audio chunk remains in temporal order.
+        content = []
+        for second in range(max(len(frames), len(chunks))):
+            unit = []
+            if second in images:
+                unit.append(images[second])
+            if second < len(chunks):
+                unit.append(chunks[second])
+            if unit:
+                content.extend(["<unit>", *unit])
+        units = sum(isinstance(item, str) and item == "<unit>" for item in content)
+    else:
+        # Official video-only chat input: images followed by the question.
+        content = [images[index] for index in indices]
+        units = len(images)
+    return dict(content=content, has_audio=row["has_audio"], video_frames=len(images),
+                audio_chunks=len(chunks), av_units=units, audio_samples=audio_samples,
+                frame_timestamps_s=indices)
+
+
+def make_model(args, system_prompt):
+    import torch
+    import transformers
+    from transformers import AutoModel, AutoTokenizer
+
+    if transformers.__version__ != "4.44.2":
+        raise RuntimeError(f"Use the validated MiniCPM environment with Transformers 4.44.2, found {transformers.__version__}")
+
+    class MiniCPMNextQA:
+        def __init__(self):
+            model_path = str(args.model)
+            self.tokenizer = AutoTokenizer.from_pretrained(
+                model_path, trust_remote_code=True, local_files_only=True,
+            )
+            self.model = AutoModel.from_pretrained(
+                model_path, trust_remote_code=True, local_files_only=True,
+                torch_dtype=torch.bfloat16, attn_implementation="sdpa", low_cpu_mem_usage=True,
+                init_vision=True, init_audio=True, init_tts=False,
+            ).eval().to("cuda:0")
+            self.context_limit = int(self.model.config.max_position_embeddings)
+
+        def prepare_media(self, row):
+            return prepare_minicpm_media(row)
+
+        def answer(self, question, media):
+            messages = [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": [*media["content"], "\n\n" + question]},
+            ]
+            prefill = []
+
+            def guard(module, positional, keywords):
+                embeddings = keywords.get("inputs_embeds")
+                if embeddings is not None and not prefill:
+                    prefill.append(int(embeddings.shape[1]))
+                    if prefill[0] + MAX_NEW_TOKENS > self.context_limit:
+                        raise RuntimeError(f"Expanded input {prefill[0]} exceeds context limit {self.context_limit}")
+
+            hook = self.model.llm.model.register_forward_pre_hook(guard, with_kwargs=True)
+            try:
+                with torch.inference_mode():
+                    raw = self.model.chat(
+                        msgs=messages, tokenizer=self.tokenizer, omni_input=media["has_audio"],
+                        generate_audio=False, sampling=False, num_beams=1, max_new_tokens=MAX_NEW_TOKENS,
+                        max_slice_nums=1, use_image_id=False, max_inp_length=None,
+                    )
+            finally:
+                hook.remove()
+            if not prefill:
+                raise RuntimeError("Expanded multimodal input was not observed")
+            if not isinstance(raw, str):
+                raise TypeError(f"Expected text-only chat result, got {type(raw).__name__}")
+            return raw.strip(), prefill[0]
+
+    return MiniCPMNextQA()
+
+
+def cpu_command(args, mode, extra=()):
+    command = [str(args.sam3_python), str(Path(__file__).resolve()),
+               "--project-root", str(args.project_root), "--manifest", str(args.manifest),
+               "--model", str(args.model), "--out-dir", str(args.out_dir),
+               "--audio-cache", str(args.audio_cache), "--answers", str(args.answers)]
+    if args.video_root:
+        command.extend(("--video-root", str(args.video_root)))
+    return command + [mode] + list(extra)
+
+
+def run(args):
+    cpu_env = dict(os.environ, CUDA_VISIBLE_DEVICES="")
+    subprocess.run(cpu_command(args, "--prepare-only"), env=cpu_env, cwd=args.project_root, check=True)
+    prepared = json.loads((args.out_dir / "prepared_inputs.json").read_text(encoding="utf-8"))
+    rows, protocol = prepared["samples"], prepared["protocol"]
+    pilot = pilot_rows(rows)
+    signature = json.dumps(protocol, sort_keys=True)
+    protocol_path = args.out_dir / f"{STEM}_protocol.json"
+
+    def parse(name, records, pilot_check=False):
+        raw = args.out_dir / f"{name}_raw.json"
+        parsed = args.out_dir / (f"{STEM}.json" if name == STEM else f"{name}_predictions.json")
+        save_json(raw, records)
+        extra = [str(raw), "--parsed", str(parsed)]
+        if pilot_check:
+            extra.append("--pilot-check")
+        subprocess.run(cpu_command(args, "--parse-raw", extra), env=cpu_env, cwd=args.project_root, check=True)
+        return parsed
+
+    with closing(sqlite3.connect(args.out_dir / "checkpoint.sqlite3")) as db:
+        with db:
+            db.execute("CREATE TABLE IF NOT EXISTS metadata (signature TEXT NOT NULL)")
+            db.execute("CREATE TABLE IF NOT EXISTS predictions (id TEXT PRIMARY KEY, result TEXT NOT NULL)")
+            previous = db.execute("SELECT signature FROM metadata").fetchone()
+            count = db.execute("SELECT COUNT(*) FROM predictions").fetchone()[0]
+            if previous is None:
+                db.execute("INSERT INTO metadata VALUES (?)", (signature,))
+            elif previous[0] != signature:
+                if count:
+                    raise RuntimeError("Manifest or inference protocol changed; use a different --out-dir")
+                db.execute("UPDATE metadata SET signature=?", (signature,))
+        save_json(protocol_path, protocol)
+        results = {sid: json.loads(value) for sid, value in db.execute("SELECT id, result FROM predictions")}
+        if not set(results).issubset({row["sample_id"] for row in rows}):
+            raise ValueError("Checkpoint contains unexpected sample IDs")
+        print(f"Checkpoint: {len(results)}/{len(rows)}", flush=True)
+        pending = pilot if args.pilot_only else rows
+        if any(row["sample_id"] not in results for row in pending):
+            import torch
+            if not torch.cuda.is_available() or torch.cuda.device_count() != 1:
+                raise RuntimeError("Expose exactly one GPU with CUDA_VISIBLE_DEVICES")
+            free = torch.cuda.mem_get_info(0)[0] // 2 ** 20
+            if free < 24 * 1024:
+                raise RuntimeError(f"Only {free} MiB free; need at least 24576 MiB to start")
+            print("Loading MiniCPM-o 2.6 on", torch.cuda.get_device_name(0), f"free={free} MiB", flush=True)
+            model = make_model(args, protocol["system_prompt"])
+            last_video, media = None, None
+            def predict(batch):
+                nonlocal last_video, media
+                for row in batch:
+                    sid = row["sample_id"]
+                    if sid in results:
+                        continue
+                    if row["video_id"] != last_video:
+                        media = None
+                        media = model.prepare_media(row)
+                        last_video = row["video_id"]
+                    print(f"[{len(results)+1}/{len(rows)}] {sid} {row['question_type']}: "
+                          f"{media['video_frames']} frames, {media['audio_chunks']} audio chunks", flush=True)
+                    raw, input_tokens = model.answer(row["prompt"], media)
+                    record = {key: row[key] for key in ("sample_id", "dataset", "split", "video_id", "question_id",
+                                                        "question_type", "task_group")}
+                    record.update(condition=CONDITION, raw_output=raw, has_audio=row["has_audio"],
+                                  source_video_has_audio=row["has_audio"], video_frames=media["video_frames"],
+                                  audio_chunks=media["audio_chunks"], input_tokens=input_tokens,
+                                  av_units=media["av_units"], audio_samples=media["audio_samples"],
+                                  frame_timestamps_s=media["frame_timestamps_s"],
+                                  protocol=dict(graph_supplied=False, ground_truth_used=False,
+                                                audio_source=row["audio_path"], max_new_tokens=MAX_NEW_TOKENS))
+                    with db:
+                        db.execute("INSERT INTO predictions VALUES (?, ?)", (sid, json.dumps(record, ensure_ascii=False)))
+                    results[sid] = record
+                    print(f"Saved {sid}: {raw!r}", flush=True)
+            predict(pilot)
+            parse("pilot_6", [results[row["sample_id"]] for row in pilot], True)
+            print("Pilot passed" if args.pilot_only else "Pilot passed; continuing the frozen full selection", flush=True)
+            if not args.pilot_only:
+                predict(sorted(rows, key=lambda row: (row["video_path"], row["sample_id"])))
+            print(f"Peak CUDA allocated: {torch.cuda.max_memory_allocated() / 2**30:.2f} GiB", flush=True)
+            del model, media
+            gc.collect()
+            torch.cuda.empty_cache()
+    if args.pilot_only:
+        parse("pilot_6", [results[row["sample_id"]] for row in pilot], True)
+        return
+    predictions = parse(STEM, [results[row["sample_id"]] for row in rows])
+    subprocess.run(cpu_command(args, "--score-only", ["--predictions", str(predictions)]),
+                   env=cpu_env, cwd=args.project_root, check=True)
+    print(f"Finished {len(rows)}/{len(rows)}. Predictions: {predictions}", flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--project-root", type=Path, default=PROJECT)
+    parser.add_argument("--sam3-python", type=Path, default=_thg.PYTHON)
+    parser.add_argument("--model", type=Path, default=PROJECT.parent / "model_weights/MiniCPM-o-2_6")
+    parser.add_argument("--manifest", type=Path)
+    parser.add_argument("--answers", type=Path)
+    parser.add_argument("--audio-cache", type=Path)
+    parser.add_argument("--video-root", type=Path)
+    parser.add_argument("--out-dir", type=Path)
+    parser.add_argument("--preflight-only", "--prepare-only", action="store_true", dest="prepare_only")
+    parser.add_argument("--pilot-only", action="store_true")
+    parser.add_argument("--parse-raw", type=Path)
+    parser.add_argument("--parsed", type=Path)
+    parser.add_argument("--pilot-check", action="store_true")
+    parser.add_argument("--score-only", action="store_true")
+    parser.add_argument("--predictions", type=Path)
+    args = parser.parse_args()
+    args.project_root = args.project_root.resolve(strict=True)
+    os.chdir(args.project_root)
+    sys.path.insert(0, str(args.project_root))
+    defaults = dict(manifest="outputs/nextqa/s00_frozen_manifest/nextqa_test_8564.json",
+                    answers="outputs/nextqa/s00_frozen_manifest/nextqa_test_8564_answers.json",
+                    audio_cache="outputs/nextqa/s00_audio_cache_16k_mono",
+                    out_dir="outputs/nextqa/minicpmo26_baseline")
+    for name, relative in defaults.items():
+        value = getattr(args, name) or args.project_root / relative
+        setattr(args, name, value.resolve())
+    args.model = args.model.resolve()
+    args.out_dir.mkdir(parents=True, exist_ok=True)
+    if args.parse_raw:
+        if not args.parsed:
+            parser.error("--parse-raw requires --parsed")
+        parse_predictions(args)
+    elif args.score_only:
+        args.predictions = args.predictions or args.out_dir / f"{STEM}.json"
+        score_predictions(args)
+    elif args.prepare_only:
+        prepare(args)
+    else:
+        with (args.out_dir / "run.lock").open("a") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as error:
+                raise RuntimeError(f"Another process is already using {args.out_dir}") from error
+            run(args)
+
+
+if __name__ == "__main__":
+    main()
